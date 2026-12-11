@@ -405,6 +405,11 @@ $credentialsSaved = isset($settings['_key'], $settings['_secret']);
 .mj-relay .mj-toolbar,.mj-relay .mj-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .mj-relay .mj-toolbar{justify-content:space-between}
 .mj-relay .mj-toolbar form,.mj-relay .mj-actions form{margin:0}
+.mj-relay .mj-filters{display:flex;flex-wrap:wrap;align-items:end;gap:10px 14px;margin-top:14px}
+.mj-relay .mj-filters label{margin:0}
+.mj-relay .mj-filter-search{flex:1 1 260px;max-width:420px}
+.mj-relay .mj-filter-count{margin:0;color:#526476}
+.mj-relay .mj-row[hidden],.mj-relay .mj-no-results[hidden]{display:none}
 .mj-relay .mj-status{margin:12px 0;padding:9px 12px;background:#edf5fe;border-left:3px solid #3572b3}
 .mj-relay .mj-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1.2fr) minmax(0,1fr);align-items:center;gap:10px}
 .mj-relay .mj-grid>span{min-width:0;overflow-wrap:anywhere}
@@ -478,6 +483,22 @@ $credentialsSaved = isset($settings['_key'], $settings['_secret']);
 <button class="btn btn-default" name="action" value="refresh">Refresh Mailjet status</button>
 </form>
 </div>
+<div class="mj-filters" aria-label="Domain search and filters">
+<label class="mj-filter-search" for="mj-search">Search domains or accounts
+<input class="form-control" id="mj-search" type="search" placeholder="e.g. example.com" autocomplete="off"></label>
+<label for="mj-filter">Status
+<select class="form-control" id="mj-filter">
+<option value="">All domains</option>
+<option value="mailjet">Routing through Mailjet</option>
+<option value="smtp2go">SMTP2GO route</option>
+<option value="route-issue">Mailjet routing needs attention</option>
+<option value="suspended">Suspended</option>
+<option value="no-mailboxes">No active mailboxes</option>
+<option value="external-mail">External mail</option>
+</select></label>
+<button class="btn btn-default" type="button" id="mj-clear-filters">Clear</button>
+<p class="mj-filter-count" role="status" id="mj-filter-count"></p>
+</div>
 <div class="mj-grid mj-columns" aria-hidden="true"><span>Domain</span><span>Account</span><span>Outbound route</span><span>Mailjet sender</span></div>
 <?php }
 foreach ($fragment ? [$activeDomain => $domains[$activeDomain]] : $domains as $domain => $account):
@@ -499,9 +520,19 @@ foreach ($fragment ? [$activeDomain => $domains[$activeDomain]] : $domains as $d
     $stage = !$registrationKnown || ($registered && count($rowDetail) <= 1) ? 1
         : (!$registered ? 2 : (!$rowDnsReady ? 3 : (!$rowActive ? 4 : 5)));
     $complete = $stage === 5 && $route === 'Mailjet';
+    $filters = array_filter([
+        $route === 'Mailjet' ? 'mailjet' : '',
+        str_starts_with($route, 'SMTP2GO') ? 'smtp2go' : '',
+        isset($settings[$domain]) && $route !== 'Mailjet' ? 'route-issue' : '',
+        $suspended ? 'suspended' : '',
+        $mailboxes === 'No active mailboxes' ? 'no-mailboxes' : '',
+        $mailboxes === 'External mail' ? 'external-mail' : '',
+    ]);
+
 
 ?>
-<details class="mj-row<?= $suspended ? ' mj-row-suspended' : '' ?>" id="<?= h($rowId) ?>"<?= $isActive ? ' open' : '' ?>>
+<details class="mj-row<?= $suspended ? ' mj-row-suspended' : '' ?>" id="<?= h($rowId) ?>"
+data-search="<?= h($domain . ' ' . $account) ?>" data-filters="<?= h(implode(' ', $filters)) ?>"<?= $isActive ? ' open' : '' ?>>
 <summary class="mj-grid">
 <span class="mj-domain"><?= h($domain) ?><?php if ($suspended): ?><span class="mj-suspended-badge">Suspended</span><?php endif; ?>
 <?php if ($mailboxes !== ''): ?><span class="<?= $mailboxes === 'No active mailboxes' ? 'mj-mailbox-alert' : 'mj-mailbox-note' ?>"><?= h($mailboxes) ?></span><?php endif; ?></span>
@@ -633,10 +664,40 @@ if ($fragment) {
     return;
 }
 ?>
+<p class="mj-no-results" id="mj-no-results" hidden>No domains match your search and filter.</p>
 </section>
 </div>
 <script>
 const mailjetRelay = document.querySelector('.mj-relay');
+const domainSearch = document.getElementById('mj-search');
+const domainFilter = document.getElementById('mj-filter');
+const domainCount = document.getElementById('mj-filter-count');
+const noDomains = document.getElementById('mj-no-results');
+const domainRows = Array.from(mailjetRelay.querySelectorAll('.mj-row'));
+
+function filterDomains() {
+    const query = domainSearch.value.trim().toLowerCase();
+    const status = domainFilter.value;
+    let visible = 0;
+    for (const row of domainRows) {
+        const matches = row.dataset.search.toLowerCase().includes(query)
+            && (!status || row.dataset.filters.split(' ').includes(status));
+        row.hidden = !matches;
+        if (matches) visible++;
+    }
+    domainCount.textContent = `${visible} of ${domainRows.length} domains`;
+    noDomains.hidden = visible !== 0;
+}
+domainSearch.addEventListener('input', filterDomains);
+domainFilter.addEventListener('change', filterDomains);
+document.getElementById('mj-clear-filters').addEventListener('click', () => {
+    domainSearch.value = '';
+    domainFilter.value = '';
+    filterDomains();
+    domainSearch.focus({ preventScroll: true });
+});
+filterDomains();
+
 mailjetRelay.addEventListener('click', (event) => {
     const link = event.target.closest('[data-mj-dns-popup]');
     if (!link || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -697,7 +758,10 @@ mailjetRelay.addEventListener('submit', async (event) => {
         panel.replaceWith(updatedPanel);
         const updatedSummary = updatedRow.querySelector('summary');
         row.querySelector('summary').replaceWith(updatedSummary);
-        (updatedPanel.querySelector('.btn-primary') || updatedSummary).focus({ preventScroll: true });
+        row.dataset.filters = updatedRow.dataset.filters;
+        filterDomains();
+        const focusTarget = row.hidden ? domainFilter : (updatedPanel.querySelector('.btn-primary') || updatedSummary);
+        focusTarget.focus({ preventScroll: true });
     } catch (error) {
         let status = panel.querySelector('.mj-status');
         if (!status) {

@@ -35,6 +35,8 @@ Inbound email continues to follow the domain's MX records. Apps that connect dir
 
 ## Reading the domain list
 
+Search by domain or cPanel account, and use the status filter to narrow the list by routing, suspension, or mailbox availability.
+
 - **Mailjet bypassed** means Mailjet is enabled in the plugin but Exim selected SMTP2GO for the routing probe. Review the pre-build hook and Exim configuration before using the domain in production.
 - **Suspended** is the cPanel account status and applies to all of its domains.
 - **No active mailboxes** excludes the default cPanel mailbox and catch-all. It is based on local mailbox accounts with login and incoming mail enabled. **External mail** means mailbox inventory is managed elsewhere.
