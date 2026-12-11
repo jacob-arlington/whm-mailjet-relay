@@ -26,7 +26,10 @@ The installer previews the Exim configuration, saves private backups, registers 
 3. Use **Add domain to Mailjet** when prompted. It registers the entire sending domain under the saved API key.
 4. Publish the ownership TXT, SPF, and DKIM records at the authoritative DNS provider. Keep a single SPF record and preserve any existing providers needed during the migration. For supported Cloudflare domains, **Open Mailjet automatic DNS setup** opens the selected sender's Mailjet page. Availability of the sign-in and approval flow is controlled by Mailjet. The values in WHM can also be entered manually.
 5. Click **Check DNS**, then **Activate in Mailjet** when the DNS checks are ready. SPF and DKIM results come from Mailjet. The DMARC indicator shows whether a domain-level policy is published. A published DMARC policy is independent of the DMARC result on an individual message.
-6. Click **Enable Mailjet routing**. WHM checks Exim's effective route for enabled domains. Send a test to an external mailbox and check its received SPF, DKIM, and DMARC headers.
+6. Click **Enable Mailjet routing**. WHM checks Exim's effective route for enabled domains.
+7. After routing is active, enter an external recipient and click **Send test email**. WHM checks the actual recipient's route before submitting the message to Exim. The test uses `postmaster@your-domain` and displays its message ID. Confirm arrival and check the recipient's SPF, DKIM, and DMARC results.
+
+The DNS results panel shows the record values and highlights missing DMARC. If no domain-level DMARC record is present, it shows the recommended starter TXT record (`v=DMARC1; p=none;`) and a shortcut to Cloudflare for Cloudflare-hosted zones. Publish the record at your DNS provider and recheck. The Mailjet-hosted automatic DNS approval is separate from this DMARC step.
 
 Inbound email continues to follow the domain's MX records. Apps that connect directly to an upstream SMTP service need to be migrated separately.
 

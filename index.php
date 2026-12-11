@@ -5,6 +5,7 @@ const STATE = '/var/cpanel/mailjet-relay';
 const ROUTES = STATE . '/routes';
 const CONFIG = '/etc/exim.conf';
 const API = 'https://api.mailjet.com/v3/REST';
+const DMARC_STARTER_POLICY = 'v=DMARC1; p=none;';
 
 if (($_SERVER['REMOTE_USER'] ?? '') !== 'root' || posix_geteuid() !== 0) {
     http_response_code(403);
@@ -143,16 +144,55 @@ function mailboxStatus(string $domain, string $account, bool $suspended, bool $l
     return 'No active mailboxes';
 }
 
+function probeRoute(string $sender, string $recipient): string {
+    $output = [];
+    exec('/usr/bin/timeout 3 /usr/sbin/exim -f ' . escapeshellarg($sender)
+        . ' -bt -- ' . escapeshellarg($recipient) . ' 2>/dev/null', $output, $status);
+    return $status === 0 ? implode("\n", $output) : '';
+}
+
+function isMailjetRoute(string $result): bool {
+    return (bool) preg_match('/router = mailjet_relay_router, transport = mailjet_relay_smtp\b/', $result);
+}
+
+function sendTestEmail(string $domain, mixed $recipient): string {
+    if (!is_string($recipient) || strlen($recipient) > 254 ||
+        !filter_var($recipient, FILTER_VALIDATE_EMAIL)) {
+        throw new RuntimeException('Enter a valid recipient email address.');
+    }
+    $sender = 'postmaster@' . $domain;
+    if (!isMailjetRoute(probeRoute($sender, $recipient))) {
+        throw new RuntimeException('Exim does not select Mailjet for this recipient. Enter an external test address.');
+    }
+    $id = 'mailjet-test-' . bin2hex(random_bytes(8)) . '@' . $domain;
+    $email = "From: $sender\r\nTo: $recipient\r\nSubject: Mailjet relay test for $domain\r\n"
+        . 'Date: ' . date(DATE_RFC2822) . "\r\nMessage-ID: <$id>\r\n"
+        . "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+        . "This test was submitted through Mailjet Relay in WHM for $domain.\r\n";
+    $process = proc_open(
+        ['/usr/bin/timeout', '10', '/usr/sbin/exim', '-odb', '-oi', '-f', $sender, '--', $recipient],
+        [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+        $pipes
+    );
+    if (!is_resource($process)) {
+        throw new RuntimeException('Could not start Exim.');
+    }
+    $written = fwrite($pipes[0], $email);
+    fclose($pipes[0]);
+    $status = proc_close($process);
+    if ($written !== strlen($email) || $status !== 0) {
+        throw new RuntimeException('Exim did not confirm submission. Check the mail queue before trying again.');
+    }
+    return "Test queued for $recipient. Message-ID: $id";
+}
+
 function currentRoute(string $domain, string $account, array $settings, array $smtp2go, bool $installed): string {
     if (($settings[$domain] ?? '') === 'enabled') {
         if (!$installed) {
             return 'Mailjet enabled · router missing';
         }
-        $output = [];
-        exec('/usr/bin/timeout 3 /usr/sbin/exim -f ' .
-            escapeshellarg('probe@' . $domain) . ' -bt postmaster@gmail.com 2>/dev/null', $output);
-        $result = implode("\n", $output);
-        if (preg_match('/router = mailjet_relay_router, transport = mailjet_relay_smtp\b/', $result)) {
+        $result = probeRoute('probe@' . $domain, 'postmaster@gmail.com');
+        if (isMailjetRoute($result)) {
             return 'Mailjet';
         }
         if (preg_match('/router = sendbysmarthostsrouter(?:_user)?,/', $result)) {
@@ -235,7 +275,7 @@ try {
                 unset($settings[$domain]);
                 writeRoutes($settings);
                 $message = "Mailjet routing disabled for $domain.";
-            } elseif (in_array($action, ['provider', 'register', 'records', 'check', 'activate', 'enable'], true)) {
+            } elseif (in_array($action, ['provider', 'register', 'records', 'check', 'activate', 'enable', 'test_email'], true)) {
                 $detail = ['Domain' => $domain];
                 if (!$eximReady) {
                     throw new RuntimeException('Exim relay configuration needs attention before setup can continue.');
@@ -289,6 +329,17 @@ try {
                             $message = "Mailjet routing enabled for $domain.";
                         }
                     }
+                    if ($action === 'test_email') {
+                        if (($settings[$domain] ?? '') !== 'enabled' || !$active || !$authenticationReady) {
+                            $message = 'Activate the domain, verify SPF and DKIM, and enable Mailjet routing before sending a test.';
+                        } else {
+                            try {
+                                $message = sendTestEmail($domain, $_POST['recipient'] ?? '');
+                            } catch (RuntimeException $e) {
+                                $message = $e->getMessage();
+                            }
+                        }
+                    }
                     $dmarcRecords = @dns_get_record('_dmarc.' . $domain . '.', DNS_TXT);
                     $dmarcPolicy = '';
                     if ($dmarcRecords !== false) {
@@ -319,7 +370,7 @@ try {
                         'DMARC name' => '_dmarc.' . $domain,
                         'Published DMARC value' => implode("\n", $policies ?? []),
                     ];
-                } elseif (in_array($action, ['check', 'activate', 'enable'], true)) {
+                } elseif (in_array($action, ['check', 'activate', 'enable', 'test_email'], true)) {
                     $message = 'Add this sending domain to Mailjet first.';
                 }
             } else {
@@ -508,6 +559,15 @@ foreach ($fragment ? [$activeDomain => $domains[$activeDomain]] : $domains as $d
 <?php endif; ?>
 </form>
 </div>
+<?php if ($complete): ?>
+<form class="mj-actions mj-credentials" method="post" action="#<?= h($rowId) ?>">
+<input type="hidden" name="csrf" value="<?= h($csrf) ?>">
+<input type="hidden" name="domain" value="<?= h($domain) ?>">
+<label>Test recipient <input type="email" name="recipient" required maxlength="254" placeholder="you@example.com"></label>
+<button class="btn btn-primary" name="action" value="test_email">Send test email</button>
+</form>
+<p>From <code>postmaster@<?= h($domain) ?></code></p>
+<?php endif; ?>
 </section>
 <?php if (count($rowDetail) > 1): ?>
 <section class="mj-dns-results">
@@ -521,6 +581,27 @@ foreach ($fragment ? [$activeDomain => $domains[$activeDomain]] : $domains as $d
 <strong><?= h($record) ?></strong><span><?= h($status) ?></span></li>
 <?php endforeach; ?>
 </ul>
+<?php if ($rowDetail['DMARC status'] === 'No domain record found'): ?>
+<?php
+$dmarcName = $rowDetail['DMARC name'];
+$zoneSuffix = '.' . ($rowProvider['zone'] ?? '');
+if ($isCloudflare && str_ends_with(strtolower($dmarcName), strtolower($zoneSuffix))) {
+    $dmarcName = substr($dmarcName, 0, -strlen($zoneSuffix));
+}
+?>
+<div class="mj-records">
+<h4>Add the recommended DMARC record</h4>
+<p>Mailjet recommends starting in monitoring mode. Publish this TXT record<?= $isCloudflare ? ' in the Cloudflare zone <strong>' . h($rowProvider['zone']) . '</strong>' : ' at your authoritative DNS provider' ?>, then run the DNS check again.</p>
+<dl>
+<dt>Type</dt><dd>TXT</dd>
+<dt>Name</dt><dd><code><?= h($dmarcName) ?></code></dd>
+<dt>Content</dt><dd><code><?= h(DMARC_STARTER_POLICY) ?></code></dd>
+</dl>
+<?php if ($isCloudflare): ?>
+<p><a class="btn btn-default" href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">Open Cloudflare DNS</a></p>
+<?php endif; ?>
+</div>
+<?php endif; ?>
 <div class="mj-records">
 <?php if (strtolower($rowDetail['Mailjet sender status']) !== 'active' && $rowDetail['Ownership TXT name'] !== '' && $rowDetail['Ownership TXT value'] !== ''): ?>
 <?php if ($isCloudflare): ?>
@@ -593,7 +674,8 @@ mailjetRelay.addEventListener('submit', async (event) => {
         check: 'Checking DNS…',
         activate: 'Activating domain…',
         enable: 'Enabling Mailjet routing…',
-        disable: 'Disabling Mailjet routing…'
+        disable: 'Disabling Mailjet routing…',
+        test_email: 'Submitting test email to Exim…'
     };
     loader.firstElementChild.append(progress[button.value] || 'Updating domain…');
     panel.append(loader);
