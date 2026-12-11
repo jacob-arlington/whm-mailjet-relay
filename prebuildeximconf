@@ -1,0 +1,45 @@
+#!/usr/bin/python3
+"""Keep Mailjet ahead of the SMTP2GO block when Exim is rebuilt."""
+
+import os
+from pathlib import Path
+import re
+import tempfile
+
+config = Path('/etc/exim.conf.local')
+original = config.read_text()
+marker = '# MAILJET-RELAY-ROUTER\n'
+smtp2go = '#SMTP2GO-PREROUTERS-BEGIN\n'
+if marker not in original or smtp2go not in original:
+    raise SystemExit(0)
+
+router = re.search(r'(?m)^# MAILJET-RELAY-ROUTER\nmailjet_relay_router:\n(?:[ \t]+[^\n]+\n)+', original)
+if router is None or original.count(smtp2go) != 1:
+    raise SystemExit('Unable to identify Mailjet and SMTP2GO routers')
+
+updated = original
+if router.start() > original.index(smtp2go):
+    updated = original[:router.start()] + original[router.end():]
+    updated = updated.replace(smtp2go, router[0] + '\n' + smtp2go, 1)
+
+auth = 'sendbysmarthosts:\n'
+guard = '  client_condition = ${if match_domain{$host}{in-v3.mailjet.com : in.mailjet.com}{no}{yes}}\n'
+if updated.count(auth) != 1:
+    raise SystemExit('Unable to identify the SMTP2GO authenticator')
+if auth + guard not in updated:
+    updated = updated.replace(auth, auth + guard, 1)
+
+if updated != original:
+    metadata = config.stat()
+    with tempfile.NamedTemporaryFile(mode='w', dir=config.parent, prefix='.mailjet-exim-', delete=False) as draft:
+        temp = Path(draft.name)
+        try:
+            draft.write(updated)
+            draft.flush()
+            os.fchown(draft.fileno(), metadata.st_uid, metadata.st_gid)
+            os.fchmod(draft.fileno(), metadata.st_mode & 0o777)
+            if config.read_text() != original:
+                raise SystemExit('Exim configuration changed during the Mailjet pre-build hook')
+            temp.replace(config)
+        finally:
+            temp.unlink(missing_ok=True)
